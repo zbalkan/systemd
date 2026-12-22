@@ -1,0 +1,54 @@
+name: DNSSEC wildcard regression
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - probe/nsec3-before-fix
+      - probe/nsec3-after-fix
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            "$CC" meson ninja-build gperf pkg-config \
+            libcap-dev libmount-dev libssl-dev libcrypt-dev \
+            python3-jinja2
+
+      - name: Record environment
+        run: |
+          git rev-parse HEAD
+          "$CC" --version
+          openssl version
+
+      - name: Configure
+        run: |
+          meson setup build \
+            -Dmode=developer -Dopenssl=enabled \
+            -Dbpf-framework=disabled -Dman=disabled
+
+      - name: Build test-dnssec
+        run: ninja -C build test-dnssec
+
+      - name: Wildcard regression test
+        env:
+          TESTFUNCS: test_dnssec_test_positive_wildcard
+        run: build/test-dnssec
+
+      - name: Full test-dnssec suite
+        run: build/test-dnssec
