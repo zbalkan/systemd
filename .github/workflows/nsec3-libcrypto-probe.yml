@@ -1,0 +1,126 @@
+name: NSEC3 libcrypto probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      testfunc:
+        description: "Single test to run in isolation (empty = full suite)"
+        type: string
+        default: "test_dnssec_test_positive_wildcard"
+      expect:
+        description: "Expected outcome of the isolated run"
+        type: choice
+        options: [pass, crash]
+        default: crash
+  push:
+    branches:
+      - "probe/**"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+      PROBE_TESTFUNC: ${{ github.event_name == 'workflow_dispatch' && inputs.testfunc || '' }}
+      PROBE_EXPECT: ${{ inputs.expect || (github.ref_name == 'probe/nsec3-after-fix' && 'pass' || 'crash') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            "${CC}" meson ninja-build gperf pkg-config \
+            libcap-dev libmount-dev libssl-dev libcrypt-dev \
+            python3-jinja2 gdb
+
+      - name: Record environment
+        run: |
+          git rev-parse HEAD
+          "$CC" --version
+          pkg-config --modversion openssl
+          openssl version -a
+          meson --version
+
+      - name: Configure
+        run: |
+          meson setup build \
+            -Dmode=developer -Dopenssl=enabled \
+            -Dbpf-framework=disabled -Dman=disabled
+
+      - name: Build test-dnssec
+        run: ninja -C build test-dnssec
+
+      - name: Full test-dnssec run
+        id: full
+        run: |
+          set +e
+          env -u TESTFUNCS build/test-dnssec
+          rc=$?
+          echo "full-suite exit: $rc"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+
+      - name: Isolated run
+        id: isolated
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set +e
+          if [ "$EVENT_NAME" = push ]; then
+            export TESTFUNCS=test_dnssec_test_positive_wildcard
+          elif [ -n "$PROBE_TESTFUNC" ]; then
+            export TESTFUNCS="$PROBE_TESTFUNC"
+          else
+            unset TESTFUNCS
+          fi
+          build/test-dnssec
+          rc=$?
+          echo "isolated exit: $rc"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [ "$rc" -gt 128 ]; then
+            echo "result=crash (signal $((rc - 128)))" >> "$GITHUB_OUTPUT"
+            echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          elif [ "$rc" -eq 0 ]; then
+            echo "result=pass" >> "$GITHUB_OUTPUT"
+            echo "outcome=pass" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=failed (exit $rc)" >> "$GITHUB_OUTPUT"
+            echo "outcome=failed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Backtrace on crash
+        if: steps.isolated.outputs.outcome == 'crash'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = push ]; then
+            export TESTFUNCS=test_dnssec_test_positive_wildcard
+          elif [ -n "$PROBE_TESTFUNC" ]; then
+            export TESTFUNCS="$PROBE_TESTFUNC"
+          else
+            unset TESTFUNCS
+          fi
+          gdb -batch -ex run -ex bt --args build/test-dnssec 2>&1 || true
+
+      - name: Verdict
+        env:
+          FULL_RC: ${{ steps.full.outputs.rc }}
+          GOT: ${{ steps.isolated.outputs.outcome }}
+          RESULT: ${{ steps.isolated.outputs.result }}
+          RC: ${{ steps.isolated.outputs.rc }}
+        run: |
+          echo "expected: $PROBE_EXPECT, observed: $RESULT (exit $RC)"
+          {
+            echo "### NSEC3 libcrypto probe ($CC)"
+            echo "- Full suite exit: $FULL_RC"
+            echo "- Expected: $PROBE_EXPECT"
+            echo "- Observed: $RESULT (exit $RC)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$GOT" = "$PROBE_EXPECT"
